@@ -1,0 +1,18 @@
+# Build intermediates / generated artifacts
+work/
+dist/
+original/
+keys/
+*.apk
+*.idsig
+*.zip
+*.keystore
+*.log
+
+# Local / IDE
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+docs/
+*.png
