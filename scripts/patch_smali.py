@@ -112,22 +112,33 @@ for rel in ("classes1/ikf.smali", "classes1/klb.smali"):
 #     poz.m(oak) 中：
 #       -0x2726 SHOW_SYSTEM_IME_PICKER：
 #          参数 "floating_globe" → 长按 🌐 打开系统输入法选择器（保留）
-#          参数 "space"          → 长按空格弹 Gboard LanguagePicker（屏蔽）
+#          参数 "globe"/"access_point" → 长按 🌐 打开 Gboard LanguagePicker（保留）
+#          参数 "space"          → 长按空格弹 Gboard LanguagePicker（直接消费并返回 true）
 #       -0x271b SWITCH_TO_NEXT_LANGUAGE（🌐 单击）
 #       -0x27d5 SWITCH_TO_NEXT_LANGUAGE_ALLOWING_OTHER_IMES（🌐 切换含其他输入法）
-#     只把方法内 const-string v0, "space" 改成不会命中的占位字符串，
-#     -0x2726 分支、floating_globe 分支、rza/ozt 全部保持原版。
+#     原代码在 :cond_67 处判断 "space".equals(p1) 仅用于上报 space_long_press_ime_picker 埋点，
+#     之后无条件落入 :cond_84 弹出 LanguagePicker；因此必须改为命中 "space" 时直接跳 :cond_b3
+#     返回 true，非 "space" 则跳 :cond_84 照常打开 LanguagePicker。
 poz_rel = "classes1/poz.smali"
 poz = read(poz_rel)
 poz_method = re.search(r"\.method public final m\(Loak;\)Z\s+\.registers \d+.*?\.end method", poz, re.S)
 if not poz_method:
     raise SystemExit("poz.m(oak) not found")
 poz_body = poz_method.group(0)
-if 'const-string v0, "space"' not in poz_body:
-    raise SystemExit("poz.m space action parameter not found")
-if poz_body.count('const-string v0, "space"') != 1:
-    raise SystemExit("poz.m space action parameter count unexpected")
-poz_new = poz_body.replace('const-string v0, "space"', 'const-string v0, "ggboard_blocked_space_picker"', 1)
+gap = r"(?:\s*\.line \d+\s*|\s+)*"
+space_pat = re.compile(
+    r'(const-string v0, "space"' + gap
+    + r'invoke-static \{v0, p1\}, Lj\$/util/Objects;->equals\(Ljava/lang/Object;Ljava/lang/Object;\)Z' + gap
+    + r'move-result p1' + gap + r')'
+    + r'if-eqz p1, :cond_84',
+    re.S,
+)
+matches = list(space_pat.finditer(poz_body))
+if len(matches) != 1:
+    raise SystemExit(f"poz.m space branch count unexpected: {len(matches)}")
+if ":cond_b3" not in poz_body or ":cond_84" not in poz_body:
+    raise SystemExit("poz.m target labels (:cond_84 / :cond_b3) not found")
+poz_new = space_pat.sub(r"\1if-nez p1, :cond_b3\n\n    goto :cond_84", poz_body, count=1)
 poz = poz[:poz_method.start()] + poz_new + poz[poz_method.end():]
 write(poz_rel, poz)
 

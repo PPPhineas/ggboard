@@ -72,9 +72,16 @@ public final class AsrPatch {
     private static boolean sLongPressArmed;
     private static boolean sLongPressTriggered;
     private static boolean sSpaceDown;
+    private static int sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
+    private static boolean sIgnoreUntilFinalUp;
     private static boolean sStopArmed;
     private static boolean sCancelInject;
     private static int sSwipeFocus = VoiceOverlayView.ACTION_SEND;
+    private static java.lang.reflect.Field sSoftKeyExtraTouchField;
+    private static boolean sSoftKeyExtraTouchFieldResolved;
+    private static int sSpaceKeyId;
+    private static boolean sSpaceKeyIdResolved;
+    private static WeakReference<View> sLastMainKeyboard;
 
     private static long sDownTime;
     private static float sDownX;
@@ -152,6 +159,9 @@ public final class AsrPatch {
         clearLongPress();
         sLongPressTriggered = false;
         sStopArmed = false;
+        sSpaceDown = false;
+        sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
+        sIgnoreUntilFinalUp = false;
         cancelRecording();
         sService = null;
         Log.i(TAG, "detached");
@@ -169,6 +179,8 @@ public final class AsrPatch {
         sLongPressTriggered = false;
         sStopArmed = false;
         sSpaceDown = false;
+        sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
+        sIgnoreUntilFinalUp = false;
         if (sRecording) cancelRecording();
     }
 
@@ -192,19 +204,43 @@ public final class AsrPatch {
             if (sRecording) {
                 // The finger that started the long-press is still down.
                 if (sLongPressTriggered) {
+                    int pIdx = sSpacePointerId != MotionEvent.INVALID_POINTER_ID
+                            ? ev.findPointerIndex(sSpacePointerId) : 0;
                     if (action == MotionEvent.ACTION_MOVE) {
-                        // 按住空格时左右滑动：左侧聚焦“撤回”，右侧聚焦“发送”。
-                        updateSwipeFocus(keyboard, ev.getX());
+                        // DeepSeek 风格：按住空格向上滑动进入取消区，回滑恢复发送。
+                        if (pIdx >= 0) updateSwipeCancel(keyboard, ev.getY(pIdx));
+                    } else if (action == MotionEvent.ACTION_POINTER_UP) {
+                        int upIdx = ev.getActionIndex();
+                        if (ev.getPointerId(upIdx) == sSpacePointerId) {
+                            boolean hasOtherPointer = ev.getPointerCount() > 1;
+                            updateSwipeCancel(keyboard, ev.getY(upIdx));
+                            sLongPressTriggered = false;
+                            sStopArmed = false;
+                            sSpaceDown = false;
+                            sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
+                            if (sSwipeFocus == VoiceOverlayView.ACTION_UNDO) {
+                                cancelCurrentSession();
+                                toast("已取消本次语音输入");
+                            } else {
+                                if (sStopOverlay instanceof VoiceOverlayView) {
+                                    ((VoiceOverlayView) sStopOverlay).setProcessing();
+                                }
+                                stopAndTranscribe();
+                            }
+                            sIgnoreUntilFinalUp = hasOtherPointer;
+                        }
                     } else if (action == MotionEvent.ACTION_UP) {
-                        updateSwipeFocus(keyboard, ev.getX());
+                        updateSwipeCancel(keyboard, pIdx >= 0 ? ev.getY(pIdx) : ev.getY());
                         sLongPressTriggered = false;
                         sStopArmed = false;
                         sSpaceDown = false;
+                        sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
+                        sIgnoreUntilFinalUp = false;
                         if (sSwipeFocus == VoiceOverlayView.ACTION_UNDO) {
                             cancelCurrentSession();
-                            toast("已撤回本次语音输入");
+                            toast("已取消本次语音输入");
                         } else {
-                            // “松手结束”：松开空格立即结束录音并进入识别确认面板。
+                            // “松手发送”：松开空格立即结束录音并进入识别。
                             if (sStopOverlay instanceof VoiceOverlayView) {
                                 ((VoiceOverlayView) sStopOverlay).setProcessing();
                             }
@@ -214,12 +250,15 @@ public final class AsrPatch {
                         sLongPressTriggered = false;
                         sStopArmed = false;
                         sSpaceDown = false;
+                        sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
+                        sIgnoreUntilFinalUp = false;
                         cancelCurrentSession();
                     }
                     return true;
                 }
                 // A new tap while recording: only a tap on Space stops the recording.
                 if (action == MotionEvent.ACTION_DOWN) {
+                    sIgnoreUntilFinalUp = false;
                     boolean onSpace = isOnSpace(keyboard, ev.getX(), ev.getY());
                     dbg("recording tap onSpace=" + onSpace);
                     sStopArmed = onSpace;
@@ -237,39 +276,66 @@ public final class AsrPatch {
                 return false;
             }
 
+            if (sIgnoreUntilFinalUp) {
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    sIgnoreUntilFinalUp = false;
+                }
+                if (action != MotionEvent.ACTION_DOWN) {
+                    return true;
+                }
+                sIgnoreUntilFinalUp = false;
+            }
+
             switch (action) {
                 case MotionEvent.ACTION_DOWN:
                     clearLongPress();
                     sLongPressTriggered = false;
                     sStopArmed = false;
                     sSpaceDown = false;
+                    sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
+                    sIgnoreUntilFinalUp = false;
                     boolean onSpace = ev.getPointerCount() == 1 && isOnSpace(keyboard, ev.getX(), ev.getY());
                     dbg("down onSpace=" + onSpace);
                     if (onSpace) {
                         // 关键：空格 DOWN 由 ggboard 完全接管，不再交给 Gboard。
                         // Gboard 从未收到 DOWN，就不可能启动它自带的长按切换语言/光标手势；
                         // 快速轻点时在 UP 再补发一对合成的 DOWN/UP，让 Gboard 正常输入空格/选词。
-                        sSpaceDown = true;
-                        sDownTime = SystemClock.uptimeMillis();
-                        sDownX = ev.getX();
-                        sDownY = ev.getY();
-                        sTouchSlop = ViewConfiguration.get(keyboard.getContext()).getScaledTouchSlop();
-                        if (sTouchSlop < 8) sTouchSlop = 8;
-                        AsrConfig c = AsrConfig.load(keyboard.getContext());
-                        sLongPressTask = new LongPressTask(keyboard);
-                        sLongPressArmed = true;
-                        handler().postDelayed(sLongPressTask, c.longPressMs);
+                        armSpaceGesture(keyboard, ev.getPointerId(0), ev.getX(), ev.getY());
                         return true;
                     }
                     return false;
+                case MotionEvent.ACTION_POINTER_DOWN: {
+                    int idx = ev.getActionIndex();
+                    if (!sSpaceDown) {
+                        float px = ev.getX(idx);
+                        float py = ev.getY(idx);
+                        if (isOnSpace(keyboard, px, py)) {
+                            // 双指快打交叠：前一根手指尚未抬起时另一根手指已按到空格。
+                            // 先帮 Gboard 正常收尾前指（让前一个字母上屏），再由 ggboard 接管空格手势，
+                            // 绝不把空格的 POINTER_DOWN 透传给 Gboard。
+                            finishOtherPointersForGboard(keyboard, ev, idx);
+                            armSpaceGesture(keyboard, ev.getPointerId(idx), px, py);
+                            dbg("pointer_down onSpace intercepted");
+                            return true;
+                        }
+                        return false;
+                    }
+                    // 已经按住空格时又按下另一根手指：取消长按定时，避免误触录音，事件继续吞掉。
+                    if (sLongPressArmed) {
+                        clearLongPress();
+                    }
+                    return true;
+                }
                 case MotionEvent.ACTION_MOVE:
                     if (!sSpaceDown) return false;
                     if (sLongPressArmed) {
-                        if (ev.getPointerCount() > 1) {
+                        int pIdx = sSpacePointerId != MotionEvent.INVALID_POINTER_ID
+                                ? ev.findPointerIndex(sSpacePointerId) : 0;
+                        if (pIdx < 0) {
                             clearLongPress();
                         } else {
-                            float dx = ev.getX() - sDownX;
-                            float dy = ev.getY() - sDownY;
+                            float dx = ev.getX(pIdx) - sDownX;
+                            float dy = ev.getY(pIdx) - sDownY;
                             if (dx * dx + dy * dy > (float) (sTouchSlop * 2) * (sTouchSlop * 2)) {
                                 clearLongPress();
                             }
@@ -277,12 +343,45 @@ public final class AsrPatch {
                     }
                     // 手指仍属于空格手势：MOVE 全部吞掉，不能漏给 Gboard 的原生手势识别器。
                     return true;
+                case MotionEvent.ACTION_POINTER_UP: {
+                    if (!sSpaceDown) return false;
+                    int upIdx = ev.getActionIndex();
+                    int upPid = ev.getPointerId(upIdx);
+                    if (upPid != sSpacePointerId) {
+                        // 抬起的是已由 finishOtherPointersForGboard 收尾过的非空格手指，直接忽略。
+                        return true;
+                    }
+                    boolean tap = sLongPressArmed && !sLongPressTriggered;
+                    sSpaceDown = false;
+                    sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
+                    // 若此时仍有旧手指未离屏，吞掉其剩余事件直到最终 UP/CANCEL，避免重复上屏。
+                    sIgnoreUntilFinalUp = ev.getPointerCount() > 1;
+                    clearLongPress();
+                    if (sLongPressTriggered) {
+                        sLongPressTriggered = false;
+                        sStopArmed = false;
+                        if (sStarting) {
+                            sStartToken++;
+                            sStarting = false;
+                            hideGboardVoiceUi();
+                            detachStopOverlay();
+                            toast("按住空格说话，松手结束");
+                        }
+                        return true;
+                    }
+                    if (tap) {
+                        replaySpaceTap(keyboard, sDownX, sDownY, ev.getMetaState());
+                    }
+                    return true;
+                }
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
                     boolean tap = sSpaceDown && action == MotionEvent.ACTION_UP
                             && sLongPressArmed && !sLongPressTriggered;
                     boolean ownedSpace = sSpaceDown;
                     sSpaceDown = false;
+                    sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
+                    sIgnoreUntilFinalUp = false;
                     clearLongPress();
                     if (sLongPressTriggered) {
                         sLongPressTriggered = false;
@@ -300,7 +399,7 @@ public final class AsrPatch {
                         return true;
                     }
                     if (tap) {
-                        replaySpaceTap(keyboard, ev);
+                        replaySpaceTap(keyboard, sDownX, sDownY, ev.getMetaState());
                         return true;
                     }
                     return ownedSpace;
@@ -313,23 +412,104 @@ public final class AsrPatch {
         }
     }
 
-    private static void updateSwipeFocus(View keyboard, float x) {
-        int focus = x < keyboard.getWidth() / 2f ? VoiceOverlayView.ACTION_UNDO : VoiceOverlayView.ACTION_SEND;
-        sSwipeFocus = focus;
-        if (sStopOverlay instanceof VoiceOverlayView) {
-            ((VoiceOverlayView) sStopOverlay).setFocus(focus);
+    /**
+     * DeepSeek 风格上滑取消检测（带滞回防抖）：
+     * - 默认在底部区域为“松手发送”，左右晃动完全不受影响；
+     * - 手指相对按下起点 sDownY 向上滑动超过 enterUp（约 28% 键盘高，48~80dp）进入红色“松手取消”态；
+     * - 向下滑回 exitUp（enterUp * 0.55）以内恢复“松手发送”态，避免临界点抖动。
+     */
+    private static void updateSwipeCancel(View keyboard, float y) {
+        if (keyboard == null) return;
+        int kbHeight = keyboard.getHeight();
+        if (kbHeight <= 0) return;
+        float enterUp = Math.max(dp(keyboard.getContext(), 48),
+                Math.min(dp(keyboard.getContext(), 80), kbHeight * 0.28f));
+        float exitUp = enterUp * 0.55f;
+        float upDist = sDownY - y;
+
+        int nextFocus = sSwipeFocus;
+        if (sSwipeFocus != VoiceOverlayView.ACTION_UNDO) {
+            if (upDist >= enterUp) {
+                nextFocus = VoiceOverlayView.ACTION_UNDO;
+            }
+        } else {
+            if (upDist <= exitUp) {
+                nextFocus = VoiceOverlayView.ACTION_SEND;
+            }
+        }
+
+        if (nextFocus != sSwipeFocus) {
+            sSwipeFocus = nextFocus;
+            vibrate(nextFocus == VoiceOverlayView.ACTION_UNDO ? 16 : 10);
+            if (sStopOverlay instanceof VoiceOverlayView) {
+                ((VoiceOverlayView) sStopOverlay).setCancelPending(nextFocus == VoiceOverlayView.ACTION_UNDO);
+            }
+        }
+    }
+
+    private static void postAudioLevel(final float level) {
+        handler().post(new Runnable() {
+            @Override public void run() {
+                if (sRecording && sStopOverlay instanceof VoiceOverlayView) {
+                    ((VoiceOverlayView) sStopOverlay).setAudioLevel(level);
+                }
+            }
+        });
+    }
+
+    private static void armSpaceGesture(View keyboard, int pointerId, float x, float y) {
+        clearLongPress();
+        sLongPressTriggered = false;
+        sStopArmed = false;
+        sSpaceDown = true;
+        sSpacePointerId = pointerId;
+        sDownTime = SystemClock.uptimeMillis();
+        sDownX = x;
+        sDownY = y;
+        sTouchSlop = ViewConfiguration.get(keyboard.getContext()).getScaledTouchSlop();
+        if (sTouchSlop < 8) sTouchSlop = 8;
+        AsrConfig c = AsrConfig.load(keyboard.getContext());
+        sLongPressTask = new LongPressTask(keyboard);
+        sLongPressArmed = true;
+        handler().postDelayed(sLongPressTask, c.longPressMs);
+    }
+
+    /** 双指交叠按到空格时，把 Gboard 中已按下的前指正常收尾，防止卡键或吞字母。 */
+    private static void finishOtherPointersForGboard(View keyboard, MotionEvent ev, int spaceIdx) {
+        if (keyboard == null || ev == null) return;
+        MotionEvent synth = null;
+        try {
+            long now = SystemClock.uptimeMillis();
+            if (ev.getPointerCount() == 2) {
+                int otherIdx = spaceIdx == 0 ? 1 : 0;
+                synth = MotionEvent.obtain(ev.getDownTime(), now, MotionEvent.ACTION_UP,
+                        ev.getX(otherIdx), ev.getY(otherIdx), ev.getMetaState());
+            } else {
+                synth = MotionEvent.obtain(ev.getDownTime(), now, MotionEvent.ACTION_CANCEL,
+                        ev.getX(), ev.getY(), ev.getMetaState());
+            }
+            sCancelInject = true;
+            try {
+                keyboard.dispatchTouchEvent(synth);
+            } finally {
+                sCancelInject = false;
+            }
+        } catch (Throwable t) {
+            sCancelInject = false;
+            Log.w(TAG, "finish other pointers failed", t);
+        } finally {
+            if (synth != null) synth.recycle();
         }
     }
 
     /** 轻点空格：向 Gboard 补发一组很短的合成 DOWN/UP，使用原有的空格/候选词处理。 */
-    private static void replaySpaceTap(View keyboard, MotionEvent up) {
-        if (keyboard == null || up == null) return;
+    private static void replaySpaceTap(View keyboard, float x, float y, int meta) {
+        if (keyboard == null) return;
         MotionEvent down = null, upEvent = null;
         try {
             long now = SystemClock.uptimeMillis();
-            int meta = up.getMetaState();
-            down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, up.getX(), up.getY(), meta);
-            upEvent = MotionEvent.obtain(now, now + 24, MotionEvent.ACTION_UP, up.getX(), up.getY(), meta);
+            down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, meta);
+            upEvent = MotionEvent.obtain(now, now + 24, MotionEvent.ACTION_UP, x, y, meta);
             sCancelInject = true;
             try {
                 keyboard.dispatchTouchEvent(down);
@@ -360,32 +540,12 @@ public final class AsrPatch {
         public void run() {
             if (!sLongPressArmed) return;
             View kb = ref.get();
-            if (kb == null) {
-                sLongPressArmed = false;
-                return;
-            }
-            View current = null;
-            if (sService != null && sService.getWindow() != null && sService.getWindow().getWindow() != null) {
-                current = sService.getWindow().getWindow().getDecorView();
-            }
-            if (current != null && !isDescendant(kb, current)) {
+            if (kb == null || !kb.isAttachedToWindow() || !kb.isShown()) {
                 sLongPressArmed = false;
                 return;
             }
             onLongPressTimeout(kb);
         }
-    }
-
-    private static boolean isDescendant(View candidate, View ancestor) {
-        if (candidate == null || ancestor == null) return false;
-        if (candidate == ancestor) return true;
-        if (!(ancestor instanceof ViewGroup)) return false;
-        ViewGroup g = (ViewGroup) ancestor;
-        for (int i = 0; i < g.getChildCount(); i++) {
-            View c = g.getChildAt(i);
-            if (c == candidate || isDescendant(candidate, c)) return true;
-        }
-        return false;
     }
 
     private static void clearLongPress() {
@@ -401,6 +561,9 @@ public final class AsrPatch {
         sLongPressArmed = false;
         sLongPressTask = null;
         sLongPressTriggered = true;
+        if (kb != null) {
+            sLastMainKeyboard = new WeakReference<>(kb);
+        }
 
         if (sProcessing || sStarting) {
             sLongPressTriggered = false;
@@ -412,101 +575,212 @@ public final class AsrPatch {
         }
     }
 
-    private static Rect computeSpaceRect(View kb) {
-        View space = findSpaceKeyView(kb);
-        if (space == null) return null;
-        // 用主键盘自身的布局坐标系累加 left/top（含滚动补偿），得到与
-        // SoftKeyboardView.dispatchTouchEvent() 里 MotionEvent.getX/Y() 一致的命中矩形。
-        // 不能使用 getLocationInWindow 相减：悬浮键盘窗口存在缩放/内边距偏移时，
-        // 窗口坐标与事件本地坐标会错位，导致只能按到空格上半部、长按大概率无反应。
+    /** 用主键盘自身的本地坐标系累加 left/top（含 translation 与滚动补偿），避免窗口缩放错位。 */
+    private static Rect computeRectInKeyboard(View view, View kb) {
+        if (view == null || kb == null) return null;
         int left = 0, top = 0;
-        View cur = space;
+        View cur = view;
         while (cur != null && cur != kb) {
-            left += cur.getLeft();
-            top += cur.getTop();
+            left += cur.getLeft() + Math.round(cur.getTranslationX());
+            top += cur.getTop() + Math.round(cur.getTranslationY());
             ViewParent parent = cur.getParent();
-            if (parent instanceof View) {
-                View pv = (View) parent;
-                left -= pv.getScrollX();
-                top -= pv.getScrollY();
-            }
             if (!(parent instanceof View)) return null;
-            cur = (View) parent;
+            View pv = (View) parent;
+            left -= pv.getScrollX();
+            top -= pv.getScrollY();
+            cur = pv;
         }
         if (cur != kb) return null;
-        return new Rect(left, top, left + space.getWidth(), top + space.getHeight());
+        return new Rect(left, top, left + view.getWidth(), top + view.getHeight());
+    }
+
+    private static int getSoftKeyExtraTouch(View softKeyView) {
+        if (softKeyView == null) return 0;
+        try {
+            if (!sSoftKeyExtraTouchFieldResolved) {
+                sSoftKeyExtraTouchFieldResolved = true;
+                Class<?> c = softKeyView.getClass();
+                while (c != null) {
+                    if (c.getName().equals("com.google.android.libraries.inputmethod.widgets.SoftKeyView")) {
+                        java.lang.reflect.Field f = c.getField("j");
+                        f.setAccessible(true);
+                        sSoftKeyExtraTouchField = f;
+                        break;
+                    }
+                    c = c.getSuperclass();
+                }
+            }
+            if (sSoftKeyExtraTouchField != null) {
+                int v = sSoftKeyExtraTouchField.getInt(softKeyView);
+                return v > 0 ? v : 0;
+            }
+        } catch (Throwable ignored) {}
+        return 0;
+    }
+
+    private static int resolveSpaceKeyId(Context ctx) {
+        if (!sSpaceKeyIdResolved && ctx != null) {
+            sSpaceKeyIdResolved = true;
+            try {
+                sSpaceKeyId = ctx.getResources().getIdentifier("key_pos_space", "id", ctx.getPackageName());
+            } catch (Throwable ignored) {}
+        }
+        return sSpaceKeyId;
     }
 
     /**
-     * 区分真正的主键盘与候选建议栏/工具栏：两者都可能是 SoftKeyboardView，
-     * 不能按高度判断（横屏主键盘比竖屏矮很多，曾被 180dp 阈值误伤）。
-     * 主键盘至少有 12 个可见 SoftKeyView；建议栏通常只有 5~7 个。
+     * 仅在真正可见的子树中按 @id/key_pos_space 查找空格键：
+     * 避免中文键盘内嵌的隐藏候选词覆盖层（more_candidates_area / PageableCandidatesHolderView）
+     * 或处于 GONE 分支中的幽灵 SoftKeyView 干扰空格定位。
      */
-    private static boolean isMainKeyboard(View kb) {
-        if (!(kb instanceof ViewGroup) || kb.getWidth() <= 0 || kb.getHeight() <= 0) return false;
-        final List<View> keys = new ArrayList<>();
-        collectSoftKeys(kb, keys);
+    private static View findVisibleSpaceKeyById(View kb) {
+        if (kb == null || kb.getVisibility() != View.VISIBLE) return null;
+        int spaceId = resolveSpaceKeyId(kb.getContext());
+        if (spaceId == 0) return null;
         int minSize = dp(kb.getContext(), 18);
-        int count = 0;
-        for (View v : keys) {
-            if (v.getVisibility() == View.VISIBLE && v.getWidth() >= minSize && v.getHeight() >= minSize) count++;
-        }
-        return count >= 12;
+        return findVisibleViewById(kb, spaceId, minSize);
     }
 
-    /** 找到主键盘最底一行中最宽的键（空格键）。 */
-    private static View findSpaceKeyView(View kb) {
-        if (!(kb instanceof ViewGroup) || kb.getWidth() <= 0 || kb.getHeight() <= 0) return null;
-        final List<View> keys = new ArrayList<>();
-        collectSoftKeys(kb, keys);
-        int minSize0 = dp(kb.getContext(), 18);
-        int visibleKeys = 0;
-        for (View v : keys) {
-            if (v.getVisibility() == View.VISIBLE && v.getWidth() >= minSize0 && v.getHeight() >= minSize0) visibleKeys++;
+    private static View findVisibleViewById(View v, int targetId, int minSize) {
+        if (v == null || v.getVisibility() != View.VISIBLE) return null;
+        if (v.getId() == targetId && isSoftKeyView(v) && v.isShown()
+                && v.getWidth() >= minSize && v.getHeight() >= minSize) {
+            return v;
         }
-        // 忽略候选建议栏/工具栏里的少量 SoftKeyView，避免误判空格或吞掉建议栏触摸。
-        if (visibleKeys < 12) return null;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                View found = findVisibleViewById(g.getChildAt(i), targetId, minSize);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 计算空格键在主键盘本地坐标系下的命中矩形，与 Gboard SoftKeyboardView.A() 的行为对齐：
+     * 1) 优先通过官方 @id/key_pos_space 在可见子树中直接定位，免疫中文隐藏候选词层干扰；
+     * 2) 仅遍历可见子树下的 SoftKeyView（严格剪枝 GONE/INVISIBLE 容器），杜绝幽灵按键污染；
+     * 3) 向下延伸至主键盘底边（覆盖 Gboard clamp 底部 padding/留白命中的区域）；
+     * 4) 向左右与上方按 SoftKeyView.j 及缝隙容差外扩，但严格不侵入相邻按键本体。
+     */
+    private static Rect computeSpaceRect(View kb) {
+        if (!(kb instanceof ViewGroup) || kb.getWidth() <= 0 || kb.getHeight() <= 0) return null;
         int w = kb.getWidth();
         int h = kb.getHeight();
         int minSize = dp(kb.getContext(), 18);
         int edge = dp(kb.getContext(), 4);
         int tolerance = dp(kb.getContext(), 14);
+
+        final List<View> keys = new ArrayList<>();
+        collectSoftKeys(kb, keys);
+
+        final List<View> validViews = new ArrayList<>();
+        final List<Rect> validRects = new ArrayList<>();
         int maxTop = Integer.MIN_VALUE;
-        int[] kbLoc = new int[2];
-        int[] loc = new int[2];
-        kb.getLocationInWindow(kbLoc);
         for (View v : keys) {
-            if (v.getVisibility() != View.VISIBLE || v.getWidth() < minSize || v.getHeight() < minSize) continue;
-            v.getLocationInWindow(loc);
-            int left = loc[0] - kbLoc[0];
-            int top = loc[1] - kbLoc[1];
-            int right = left + v.getWidth();
-            int bottom = top + v.getHeight();
-            if (bottom <= edge || top >= h - edge || right <= edge || left >= w - edge) continue;
-            if (top > maxTop) maxTop = top;
+            if (!v.isShown() || v.getWidth() < minSize || v.getHeight() < minSize) continue;
+            Rect r = computeRectInKeyboard(v, kb);
+            if (r == null) continue;
+            if (r.bottom <= edge || r.top >= h - edge || r.right <= edge || r.left >= w - edge) continue;
+            validViews.add(v);
+            validRects.add(r);
+            if (r.top > maxTop) maxTop = r.top;
         }
-        if (maxTop == Integer.MIN_VALUE) return null;
-        View result = null;
-        int bestWidth = -1;
-        for (View v : keys) {
-            if (v.getVisibility() != View.VISIBLE || v.getWidth() < minSize || v.getHeight() < minSize) continue;
-            v.getLocationInWindow(loc);
-            int left = loc[0] - kbLoc[0];
-            int top = loc[1] - kbLoc[1];
-            int right = left + v.getWidth();
-            int bottom = top + v.getHeight();
-            if (bottom <= edge || top >= h - edge || right <= edge || left >= w - edge) continue;
-            if (Math.abs(top - maxTop) <= tolerance && v.getWidth() > bestWidth) {
-                bestWidth = v.getWidth();
-                result = v;
+
+        View spaceView = findVisibleSpaceKeyById(kb);
+        Rect sr = null;
+        int spaceIdx = -1;
+        if (spaceView != null) {
+            sr = computeRectInKeyboard(spaceView, kb);
+            if (sr != null) {
+                for (int i = 0; i < validViews.size(); i++) {
+                    if (validViews.get(i) == spaceView) {
+                        spaceIdx = i;
+                        break;
+                    }
+                }
+            } else {
+                spaceView = null;
             }
         }
-        return result;
+
+        if (spaceView == null) {
+            // 兜底启发式：忽略候选建议栏/工具栏里的少量 SoftKeyView。
+            if (validViews.size() < 12 || maxTop == Integer.MIN_VALUE) return null;
+            int bestWidth = -1;
+            for (int i = 0; i < validViews.size(); i++) {
+                Rect r = validRects.get(i);
+                if (Math.abs(r.top - maxTop) <= tolerance && r.width() > bestWidth) {
+                    bestWidth = r.width();
+                    spaceIdx = i;
+                }
+            }
+            if (spaceIdx < 0) return null;
+            spaceView = validViews.get(spaceIdx);
+            sr = validRects.get(spaceIdx);
+        }
+
+        int extra = getSoftKeyExtraTouch(spaceView);
+        int padX = Math.max(extra, dp(kb.getContext(), 4));
+
+        // 找相邻按键边界，避免扩展热区覆盖左右或上方的邻键本体。
+        int leftLimit = 0;
+        int rightLimit = w;
+        int topLimit = 0;
+        for (int i = 0; i < validRects.size(); i++) {
+            if (i == spaceIdx || validViews.get(i) == spaceView) continue;
+            Rect nr = validRects.get(i);
+            if (Math.abs(nr.top - sr.top) <= tolerance) {
+                if (nr.right <= sr.left && nr.right > leftLimit) leftLimit = nr.right;
+                if (nr.left >= sr.right && nr.left < rightLimit) rightLimit = nr.left;
+            } else if (nr.bottom <= sr.top && nr.right > sr.left && nr.left < sr.right) {
+                if (nr.bottom > topLimit) topLimit = nr.bottom;
+            }
+        }
+
+        int leftBound = leftLimit > 0 ? Math.max(leftLimit, (leftLimit + sr.left) / 2) : 0;
+        int rightBound = rightLimit < w ? Math.min(rightLimit, (sr.right + rightLimit) / 2) : w;
+        int hitLeft = Math.max(leftBound, sr.left - padX);
+        int hitRight = Math.min(rightBound, sr.right + padX);
+        int hitTop = Math.max(topLimit, sr.top - extra);
+        // 空格下方的底部留白/padding 区全部归属空格，与 Gboard SoftKeyboardView.A() 的 y-clamp 保持一致。
+        int hitBottom = Math.max(sr.bottom + extra, h);
+        if (hitLeft >= hitRight) {
+            hitLeft = sr.left;
+            hitRight = sr.right;
+        }
+        if (hitTop >= hitBottom) {
+            hitTop = sr.top;
+            hitBottom = Math.max(sr.bottom, h);
+        }
+        return new Rect(hitLeft, hitTop, hitRight, hitBottom);
+    }
+
+    /**
+     * 区分真正的主键盘与候选建议栏/工具栏/展开的更多候选词页：
+     * 优先确认是否存在可见的 @id/key_pos_space；找不到时再按可见 SoftKeyView >= 12 兜底。
+     */
+    private static boolean isMainKeyboard(View kb) {
+        if (!(kb instanceof ViewGroup) || kb.getVisibility() != View.VISIBLE
+                || kb.getWidth() <= 0 || kb.getHeight() <= 0) return false;
+        if (findVisibleSpaceKeyById(kb) != null) return true;
+        final List<View> keys = new ArrayList<>();
+        collectSoftKeys(kb, keys);
+        int minSize = dp(kb.getContext(), 18);
+        int count = 0;
+        for (View v : keys) {
+            if (v.isShown() && v.getWidth() >= minSize && v.getHeight() >= minSize) count++;
+        }
+        return count >= 12;
     }
 
     private static void collectSoftKeys(View v, List<View> out) {
+        // 关键：必须剪枝 GONE/INVISIBLE 容器（例如中文 26 键内嵌的隐藏更多候选词面板），
+        // 否则其内部 SoftKeyView 仍保持自身 VISIBLE 状态，会严重干扰空格定位。
+        if (v == null || v.getVisibility() != View.VISIBLE) return;
         if (isSoftKeyView(v)) {
-            out.add(v);
+            if (v.isShown()) out.add(v);
             return;
         }
         if (v instanceof ViewGroup) {
@@ -530,8 +804,18 @@ public final class AsrPatch {
 
     private static boolean isOnSpace(View kb, float x, float y) {
         Rect r = computeSpaceRect(kb);
-        if (r == null) return false;
-        return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        if (r == null) {
+            if (kb != null && y >= kb.getHeight() * 0.65f) {
+                Log.w(TAG, "space rect null on bottom touch kb=" + kb.getWidth() + "x" + kb.getHeight()
+                        + " xy=" + (int) x + "," + (int) y);
+            }
+            return false;
+        }
+        boolean hit = x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+        if (!hit && kb != null && y >= kb.getHeight() * 0.72f) {
+            Log.d(TAG, "bottom touch miss space xy=" + (int) x + "," + (int) y + " rect=" + r);
+        }
+        return hit;
     }
 
     private static int dp(Context c, int value) {
@@ -811,7 +1095,11 @@ public final class AsrPatch {
      */
     private static Rect computeKeyboardBounds(View decor, Context ctx) {
         if (decor == null || ctx == null) return null;
-        View keyboard = findSoftKeyboardView(decor);
+        View keyboard = sLastMainKeyboard != null ? sLastMainKeyboard.get() : null;
+        if (keyboard == null || !keyboard.isAttachedToWindow() || !keyboard.isShown()
+                || keyboard.getWidth() <= 0 || keyboard.getHeight() <= 0) {
+            keyboard = findSoftKeyboardView(decor);
+        }
         if (keyboard == null || keyboard.getWidth() <= 0 || keyboard.getHeight() <= 0) return null;
         int[] kloc = new int[2];
         int[] dloc = new int[2];
@@ -912,10 +1200,12 @@ public final class AsrPatch {
     }
 
     private static View findSoftKeyboardView(View v) {
-        if (v == null) return null;
+        if (v == null || v.getVisibility() != View.VISIBLE) return null;
         Class<?> c = v.getClass();
         while (c != null) {
-            if (c.getName().equals("com.google.android.libraries.inputmethod.widgets.SoftKeyboardView")) return v;
+            if (c.getName().equals("com.google.android.libraries.inputmethod.widgets.SoftKeyboardView")) {
+                return (v.isShown() && isMainKeyboard(v)) ? v : null;
+            }
             c = c.getSuperclass();
         }
         if (v instanceof ViewGroup) {
@@ -956,6 +1246,8 @@ public final class AsrPatch {
         sLongPressTriggered = false;
         sStopArmed = false;
         sSpaceDown = false;
+        sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
+        sIgnoreUntilFinalUp = false;
         clearLongPress();
         if (sRecording) {
             cancelRecording();
@@ -968,7 +1260,7 @@ public final class AsrPatch {
     private static void onVoiceUndo() {
         dbg("voice undo");
         cancelCurrentSession();
-        toast("已撤回本次语音输入");
+        toast("已取消本次语音输入");
     }
 
     private static void onVoiceSend() {
@@ -1024,7 +1316,6 @@ public final class AsrPatch {
         sRecordThread = t;
         t.start();
         vibrate(25);
-        toast("按住空格说话，松手结束");
         Log.i(TAG, "recording started");
         dbg("startRecording success");
         return true;
@@ -1058,7 +1349,7 @@ public final class AsrPatch {
 
         @Override
         public void run() {
-            short[] buf = new short[1600]; // 100 ms at 16 kHz
+            short[] buf = new short[800]; // 50 ms at 16 kHz for responsive waveform
             try {
                 while (sRecording) {
                     int n = rec.read(buf, 0, buf.length);
@@ -1084,6 +1375,10 @@ public final class AsrPatch {
                         sum += v * v;
                     }
                     int rms = (int) Math.sqrt(sum / Math.max(1, n));
+                    float level = (rms - 120f) / 2200f;
+                    if (level < 0f) level = 0f;
+                    if (level > 1f) level = 1f;
+                    postAudioLevel(level);
                     long now = SystemClock.elapsedRealtime();
                     if (rms >= cfg.vadRms) {
                         if (!sSpeechDetected) {
