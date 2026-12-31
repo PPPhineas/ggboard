@@ -1,0 +1,6 @@
+{
+  global:
+    Java_com_google_android_inputmethod_latin_asr_TinyAsrNative_*;
+  local:
+    *;
+};

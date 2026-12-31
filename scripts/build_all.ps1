@@ -1,6 +1,7 @@
-param(
+﻿param(
     [switch]$Install,
-    [switch]$SkipApktoolBuild
+    [switch]$SkipApktoolBuild,
+    [switch]$SkipSmali
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,18 +39,31 @@ if (-not (Test-Path (Join-Path $work 'apktool_base\AndroidManifest.xml'))) {
     if ($LASTEXITCODE -ne 0) { throw 'apktool decode failed' }
 }
 
-Write-Host '[2/8] 注入 ASR hook 与禁用原生语音处理器（smali）'
-if (Test-Path (Join-Path $work 'smali_patched')) { Remove-Item (Join-Path $work 'smali_patched') -Recurse -Force }
-Copy-Item (Join-Path $work 'smali') (Join-Path $work 'smali_patched') -Recurse
-python (Join-Path $root 'scripts\patch_smali.py') (Join-Path $work 'smali_patched')
-if ($LASTEXITCODE -ne 0) { throw 'patch_smali failed' }
+if (-not $SkipSmali -or -not (Test-Path (Join-Path $work 'dex_patched\classes.dex')) -or -not (Test-Path (Join-Path $work 'dex_patched\classes4.dex'))) {
+    Write-Host '[2/8] 注入 ASR 与剪贴板 hook（smali，仅补丁 classes1）'
+    $smaliPatchedC1 = Join-Path $work 'smali_patched\classes1'
+    if (Test-Path $smaliPatchedC1) { Remove-Item $smaliPatchedC1 -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path (Join-Path $work 'smali_patched') | Out-Null
+    Copy-Item (Join-Path $work 'smali\classes1') $smaliPatchedC1 -Recurse
+    python (Join-Path $root 'scripts\patch_smali.py') (Join-Path $work 'smali_patched')
+    if ($LASTEXITCODE -ne 0) { throw 'patch_smali failed' }
 
-Write-Host '[3/8] 重新汇编 4 个原始 DEX'
-foreach ($i in 1..4) {
-    $src = Join-Path $work "smali_patched\classes$i"
-    $outName = if ($i -eq 1) { 'classes.dex' } else { "classes$i.dex" }
-    & java -Xmx4g -cp $libs org.jf.smali.Main a $src -o (Join-Path $work "dex_patched\$outName")
-    if ($LASTEXITCODE -ne 0) { throw "smali assemble failed: classes$i" }
+    Write-Host '[3/8] 重新汇编 classes.dex 并复用未改动的 classes2-4.dex'
+    & java -Xmx4g -cp $libs org.jf.smali.Main a $smaliPatchedC1 -o (Join-Path $work 'dex_patched\classes.dex')
+    if ($LASTEXITCODE -ne 0) { throw 'smali assemble failed: classes1' }
+    foreach ($i in 2..4) {
+        $dexName = "classes$i.dex"
+        $origDex = Join-Path $work "dex\$dexName"
+        $dstDex = Join-Path $work "dex_patched\$dexName"
+        if (Test-Path $origDex) {
+            Copy-Item -Force $origDex $dstDex
+        } elseif (-not (Test-Path $dstDex)) {
+            & java -Xmx4g -cp $libs org.jf.smali.Main a (Join-Path $work "smali\classes$i") -o $dstDex
+            if ($LASTEXITCODE -ne 0) { throw "smali assemble failed: classes$i" }
+        }
+    }
+} else {
+    Write-Host '[2/8]-[3/8] 跳过 smali 补丁与重汇编（复用现有 dex_patched）'
 }
 
 Write-Host '[4/8] 编译 Java 辅助模块并生成 classes5.dex'
@@ -74,13 +88,20 @@ if (-not $SkipApktoolBuild -or -not (Test-Path $patchedUnsigned)) {
     if ($LASTEXITCODE -ne 0) { Get-Content (Join-Path $work 'apktool_build_patched.log') -Tail 30; throw 'apktool build failed' }
 }
 
-Write-Host '[6/8] 混合打包：保留原始资源表，仅替换 Manifest 与 5 个 DEX'
+Write-Host '[6/8] 混合打包：保留原始资源表，仅替换 Manifest、5 个 DEX 与内置原生库'
 $hybridUnsigned = Join-Path $work 'hybrid_unsigned.apk'
-python (Join-Path $root 'scripts\build_hybrid.py') $origBase $patchedUnsigned (Join-Path $work 'dex_patched') (Join-Path $helperDex 'classes.dex') $hybridUnsigned
+$nativeLibsDir = Join-Path $work 'native_libs'
+if (Test-Path $nativeLibsDir) {
+    python (Join-Path $root 'scripts\build_hybrid.py') $origBase $patchedUnsigned (Join-Path $work 'dex_patched') (Join-Path $helperDex 'classes.dex') $hybridUnsigned $nativeLibsDir
+} else {
+    python (Join-Path $root 'scripts\build_hybrid.py') $origBase $patchedUnsigned (Join-Path $work 'dex_patched') (Join-Path $helperDex 'classes.dex') $hybridUnsigned
+}
 if ($LASTEXITCODE -ne 0) { throw 'build_hybrid failed' }
 $hybridAligned = Join-Path $work 'hybrid_aligned.apk'
-& $zipalign -p -f 4 $hybridUnsigned $hybridAligned
+& $zipalign -P 16 -f 4 $hybridUnsigned $hybridAligned
 if ($LASTEXITCODE -ne 0) { throw 'zipalign failed' }
+& $zipalign -c -P 16 4 $hybridAligned
+if ($LASTEXITCODE -ne 0) { throw 'zipalign verify failed' }
 
 Write-Host '[7/8] 生成/复用签名密钥并签名 APK'
 if (-not (Test-Path $keyStore)) {

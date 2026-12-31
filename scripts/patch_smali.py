@@ -53,6 +53,21 @@ if not m:
 if "AsrPatch;->onWindowHidden" not in pbk:
     ins = "    invoke-static {}, " + HELPER + "->onWindowHidden()V\n\n"
     pbk = pbk[:m.end()] + ins + pbk[m.end():]
+
+# catch up missed screenshots when the IME window opens or starts an input session
+m = re.search(r"(\.method public final onWindowShown\(\)V\s+\.registers \d+\s*\n)", pbk)
+if not m:
+    raise SystemExit("onWindowShown header not found")
+if "AsrPatch;->onWindowShown" not in pbk[m.start():m.start() + 300]:
+    ins = "    invoke-static {}, " + HELPER + "->onWindowShown()V\n\n"
+    pbk = pbk[:m.end()] + ins + pbk[m.end():]
+
+m = re.search(r"(\.method public final onStartInputView\(Landroid/view/inputmethod/EditorInfo;Z\)V\s+\.registers \d+\s*\n)", pbk)
+if not m:
+    raise SystemExit("onStartInputView header not found")
+if "AsrPatch;->onWindowShown" not in pbk[m.start():m.start() + 300]:
+    ins = "    invoke-static {}, " + HELPER + "->onWindowShown()V\n\n"
+    pbk = pbk[:m.end()] + ins + pbk[m.end():]
 write(pbk_rel, pbk)
 
 # 2) SoftKeyboardView.dispatchTouchEvent(): run our Space long-press detector first.
@@ -177,5 +192,20 @@ if "AsrSettingsInjector;->injectFromActivity" not in qpv:
     )
     qpv = qpv.replace(resume_header, resume_header + hook, 1)
     write(qpv_rel, qpv)
+
+# 5) 建议栏剪贴板/截图卡片支持左滑、右滑或上滑划掉，立刻恢复顶部工具栏。
+#    fmw.b(...) 在把 chip 列表 v4 传给 Lqrk;->e(List) 前，v1=Lfmw (AutoPasteSuggestionHelper), v4=List<View>。
+fmw_rel = "classes1/fmw.smali"
+fmw = read(fmw_rel)
+fmw_anchor = "    invoke-virtual {v7, v4}, Lqrk;->e(Ljava/util/List;)V\n"
+if "ClipboardEnhancer;->attachSwipeToDismiss" not in fmw:
+    if fmw.count(fmw_anchor) != 1:
+        raise SystemExit(f"fmw.b chip list anchor count unexpected: {fmw.count(fmw_anchor)}")
+    fmw_hook = (
+        "    invoke-static {v1, v4}, Lcom/google/android/inputmethod/latin/asr/ClipboardEnhancer;"
+        "->attachSwipeToDismiss(Ljava/lang/Object;Ljava/util/List;)V\n\n"
+    )
+    fmw = fmw.replace(fmw_anchor, fmw_hook + fmw_anchor, 1)
+    write(fmw_rel, fmw)
 
 print("smali patched:", ROOT)

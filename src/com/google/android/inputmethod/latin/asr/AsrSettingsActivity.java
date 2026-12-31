@@ -25,6 +25,9 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
  * ggboard 语音输入设置页。
  *
@@ -47,11 +50,17 @@ public final class AsrSettingsActivity extends Activity {
     private static final int ERROR = 0xFFB3261E;
     private static final int SUCCESS = 0xFF166B43;
 
+    private TextView urlLabelView;
     private EditText urlView;
+    private TextView urlHelperView;
+    private LinearLayout keyGroup;
+    private TextView keyLabelView;
     private EditText keyView;
+    private LinearLayout modelGroup;
     private EditText modelView;
     private EditText languageView;
     private EditText promptView;
+    private LinearLayout headersGroup;
     private EditText headersView;
     private Spinner protocolView;
     private EditText timeoutView;
@@ -67,6 +76,9 @@ public final class AsrSettingsActivity extends Activity {
     private LinearLayout advancedContent;
     private TextView advancedToggle;
     private ScrollView scrollView;
+    private final Map<String, AsrConfig.ServiceProfile> profiles = new LinkedHashMap<>();
+    private String currentProtocol = AsrConfig.PROTO_DEEPSEEK;
+    private boolean updatingUi;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -91,18 +103,22 @@ public final class AsrSettingsActivity extends Activity {
         // 大标题与说明，和 Gboard 设置页一样不使用传统 ActionBar。
         TextView title = text("ggboard 设置", 29, ON_SURFACE, true);
         root.addView(title);
-        TextView subtitle = text("DeepSeek 语音识别 · 长按空格说话，再点一下空格结束", 14, ON_SURFACE_VARIANT, false);
+        TextView subtitle = text("长按空格说话，松手结束并写入当前输入框", 14, ON_SURFACE_VARIANT, false);
         subtitle.setPadding(0, dp(6), 0, dp(20));
         root.addView(subtitle);
 
         AsrConfig c = AsrConfig.load(this);
+        profiles.clear();
+        profiles.putAll(AsrConfig.loadAllProfiles(this));
+        profiles.put(c.protocol, c.toProfile());
+        currentProtocol = c.protocol;
 
         // -------------------------------------------------------------
         // 卡片 1：识别服务
         // -------------------------------------------------------------
         LinearLayout serviceCard = card(root);
-        serviceCard.addView(text("DeepSeek 语音识别", 18, ON_SURFACE, true));
-        TextView serviceSub = text("由 DeepSeek 将语音转写为文字，语种自动识别", 13, ON_SURFACE_VARIANT, false);
+        serviceCard.addView(text("语音识别服务", 18, ON_SURFACE, true));
+        TextView serviceSub = text("各服务独立记忆地址、密钥与参数，切换无需重填", 13, ON_SURFACE_VARIANT, false);
         serviceSub.setPadding(0, dp(2), 0, dp(14));
         serviceCard.addView(serviceSub);
 
@@ -110,6 +126,7 @@ public final class AsrSettingsActivity extends Activity {
         protocolView = new Spinner(this);
         ArrayAdapter<String> adapter = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, new String[]{
                 "DeepSeek 语音识别（推荐）",
+                "本地 TinyASR（离线内置）",
                 "OpenAI 兼容 multipart",
                 "原始 WAV POST",
                 "JSON Base64 POST"
@@ -134,12 +151,18 @@ public final class AsrSettingsActivity extends Activity {
         gap(serviceCard, 14);
 
         urlView = field(serviceCard, "服务地址", c.url,
-                "https://api.deepseek.com/v1/tools/asr",
+                urlHint(c.protocol),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI, false,
-                "可填服务根地址、.../v1 或完整地址，自动补全 DeepSeek ASR 路径");
-        keyView = field(serviceCard, "DeepSeek API Key", c.apiKey,
+                urlHelper(c.protocol));
+        urlLabelView = lastLabelView;
+        urlHelperView = lastHelperView;
+        keyGroup = new LinearLayout(this);
+        keyGroup.setOrientation(LinearLayout.VERTICAL);
+        serviceCard.addView(keyGroup, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        keyView = field(keyGroup, keyLabel(c.protocol), c.apiKey,
                 "sk-...", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, false,
                 "仅保存在本机；请求时放在 Authorization: Bearer 请求头中");
+        keyLabelView = lastLabelView;
         protocolHintView = text(protocolHint(protocolIndex(c.protocol)), 12, ON_SURFACE_VARIANT, false);
         protocolHintView.setPadding(dp(2), dp(2), dp(2), 0);
         protocolHintView.setLineSpacing(0, 1.18f);
@@ -219,17 +242,23 @@ public final class AsrSettingsActivity extends Activity {
         compatFields.setOrientation(LinearLayout.VERTICAL);
         compatFields.setPadding(0, dp(12), 0, 0);
         advancedContent.addView(compatFields);
-        modelView = field(compatFields, "模型（兼容协议）", c.model, "whisper-1 / whisper-large-v3 ...",
-                InputType.TYPE_CLASS_TEXT, false, "DeepSeek 模式不使用此字段");
-        languageView = field(compatFields, "语言（兼容协议）", c.language, "auto / zh / en / ja ...",
-                InputType.TYPE_CLASS_TEXT, false, "DeepSeek 会自动识别语种；此字段仅对其他协议生效");
-        promptView = field(compatFields, "提示词 Prompt（兼容协议）", c.prompt, "可填入专有名词、人名或标点风格提示",
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, true, "DeepSeek 模式不使用此字段");
+        modelGroup = new LinearLayout(this);
+        modelGroup.setOrientation(LinearLayout.VERTICAL);
+        compatFields.addView(modelGroup, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        modelView = field(modelGroup, "模型（兼容协议）", c.model, "whisper-1 / whisper-large-v3 ...",
+                InputType.TYPE_CLASS_TEXT, false, "DeepSeek / 本地 TinyASR 模式不使用此字段");
+        languageView = field(compatFields, "语言", c.language, "auto / zh / en / ru / uk ...",
+                InputType.TYPE_CLASS_TEXT, false, "auto 自动识别；本地 TinyASR 支持 zh-Hans / zh-Hant / en / ru / uk");
+        promptView = field(compatFields, "提示词 / 热词 Prompt", c.prompt, "可填入专有名词、人名或标点风格提示",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, true, "DeepSeek 模式不使用；本地 TinyASR 用作上下文热词偏置");
 
-        headersView = field(advancedContent, "额外请求头", c.extraHeaders,
+        headersGroup = new LinearLayout(this);
+        headersGroup.setOrientation(LinearLayout.VERTICAL);
+        advancedContent.addView(headersGroup, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        headersView = field(headersGroup, "额外请求头", c.extraHeaders,
                 "每行一个 Name: value，例：X-API-Key: abc",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, true,
-                "对 DeepSeek 和所有协议都会附加；Host、Content-Length 等会被忽略");
+                "对 HTTP 协议都会附加；Host、Content-Length 等会被忽略");
 
         LinearLayout advancedNumbers = new LinearLayout(this);
         advancedNumbers.setOrientation(LinearLayout.VERTICAL);
@@ -286,8 +315,15 @@ public final class AsrSettingsActivity extends Activity {
         reset.setBackground(rounded(0x00000000, 26, dp(1), OUTLINE));
         reset.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                fillFields(new AsrConfig());
-                setStatus("已填入 ggboard 的 DeepSeek 默认值，尚未保存。", ON_SURFACE_VARIANT);
+                String keptKey = keyView.getText().toString();
+                AsrConfig.ServiceProfile defProfile = AsrConfig.ServiceProfile.defaultFor(currentProtocol);
+                defProfile.apiKey = keptKey;
+                profiles.put(currentProtocol, defProfile);
+                AsrConfig def = new AsrConfig();
+                def.protocol = currentProtocol;
+                def.applyProfile(defProfile);
+                fillFields(def);
+                setStatus("已恢复当前服务与语音输入的默认值（已保留 API Key，其他服务配置不受影响；尚未保存）。", ON_SURFACE_VARIANT);
             }
         });
         secondaryRow.addView(reset, buttonLp());
@@ -311,25 +347,37 @@ public final class AsrSettingsActivity extends Activity {
         if (!isGgboardDefaultIme()) {
             setStatus("当前默认输入法不是 ggboard，请到 系统设置 > 语言和输入法 把默认输入法切到 ggboard，否则长按空格不会触发语音输入。", ERROR);
         } else {
-            setStatus("当前默认输入法：ggboard · 录音权限：" + (granted ? "已授予" : "未授予")
-                    + "。DeepSeek API Key 保存后，可先点“测试连接”确认服务可用。", ON_SURFACE_VARIANT);
+            setStatus("当前默认输入法：ggboard · 服务：" + AsrConfig.displayName(c.protocol)
+                    + " · 录音权限：" + (granted ? "已授予" : "未授予")
+                    + "。各服务独立记忆配置，切换后点“保存”生效。", ON_SURFACE_VARIANT);
         }
 
-        TextView footer = text("DeepSeek 接口：POST https://api.deepseek.com/v1/tools/asr\nmultipart 的 file 字段 · 语种自动识别 · 16 位 PCM WAV · 最长 120 秒 / 8 MiB",
+        TextView footer = text("支持 DeepSeek ASR、OpenAI 兼容 multipart（如本地 TinyASR）、原始 WAV 与 JSON Base64；切换识别服务会自动暂存并恢复各自的地址、密钥与参数。",
                 12, ON_SURFACE_VARIANT, false);
         footer.setPadding(dp(4), dp(16), dp(4), 0);
         footer.setLineSpacing(0, 1.2f);
         root.addView(footer);
 
-        // 协议切换时更新说明与兼容字段显示
+        // 协议切换时自动保存当前表单到原协议，并回填目标协议已记忆的配置。
         protocolView.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view, int position, long id) {
-                protocolHintView.setText(protocolHint(position));
-                compatFields.setVisibility(position == 0 ? View.GONE : View.VISIBLE);
+                if (updatingUi) return;
+                String nextProtocol = protocolValue(position);
+                if (!nextProtocol.equals(currentProtocol)) {
+                    profiles.put(currentProtocol, readProfileFromForm());
+                    currentProtocol = nextProtocol;
+                    AsrConfig.ServiceProfile target = profiles.get(nextProtocol);
+                    if (target == null) {
+                        target = AsrConfig.ServiceProfile.defaultFor(nextProtocol);
+                        profiles.put(nextProtocol, target);
+                    }
+                    applyProfileToForm(target);
+                }
+                applyProtocolUi(nextProtocol);
             }
             @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
         });
-        compatFields.setVisibility(protocolView.getSelectedItemPosition() == 0 ? View.GONE : View.VISIBLE);
+        applyProtocolUi(currentProtocol);
 
         scrollView.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
             @Override public android.view.WindowInsets onApplyWindowInsets(View v, android.view.WindowInsets insets) {
@@ -338,10 +386,6 @@ public final class AsrSettingsActivity extends Activity {
             }
         });
         setContentView(scrollView);
-
-        // 用户从旧版配置升级后，首次打开即把 DeepSeek 默认配置落盘。
-        c = AsrConfig.load(this);
-        fillFields(c);
     }
 
     // ---------------------------------------------------------------------
@@ -396,10 +440,14 @@ public final class AsrSettingsActivity extends Activity {
         parent.addView(v, lp);
     }
 
+    private TextView lastLabelView;
+    private TextView lastHelperView;
+
     private void fieldLabel(LinearLayout parent, String label) {
         TextView tv = text(label, 13, ON_SURFACE_VARIANT, true);
         tv.setPadding(dp(2), 0, 0, dp(6));
         parent.addView(tv);
+        lastLabelView = tv;
     }
 
     private void styleField(final EditText e) {
@@ -439,7 +487,9 @@ public final class AsrSettingsActivity extends Activity {
             h.setPadding(dp(2), dp(5), dp(2), dp(12));
             h.setLineSpacing(0, 1.15f);
             parent.addView(h);
+            lastHelperView = h;
         } else {
+            lastHelperView = null;
             gap(parent, 12);
         }
         return e;
@@ -511,15 +561,17 @@ public final class AsrSettingsActivity extends Activity {
 
     private static int protocolIndex(String p) {
         if (AsrConfig.PROTO_DEEPSEEK.equals(p)) return 0;
-        if (AsrConfig.PROTO_RAW.equals(p)) return 2;
-        if (AsrConfig.PROTO_JSON_B64.equals(p)) return 3;
-        return 1;
+        if (AsrConfig.PROTO_TINYASR.equals(p)) return 1;
+        if (AsrConfig.PROTO_RAW.equals(p)) return 3;
+        if (AsrConfig.PROTO_JSON_B64.equals(p)) return 4;
+        return 2;
     }
 
     private static String protocolValue(int index) {
         if (index == 0) return AsrConfig.PROTO_DEEPSEEK;
-        if (index == 2) return AsrConfig.PROTO_RAW;
-        if (index == 3) return AsrConfig.PROTO_JSON_B64;
+        if (index == 1) return AsrConfig.PROTO_TINYASR;
+        if (index == 3) return AsrConfig.PROTO_RAW;
+        if (index == 4) return AsrConfig.PROTO_JSON_B64;
         return AsrConfig.PROTO_OPENAI;
     }
 
@@ -528,31 +580,120 @@ public final class AsrSettingsActivity extends Activity {
             case 0:
                 return "DeepSeek 官方接口：POST /v1/tools/asr，只发送 multipart 的 file 字段，语种自动识别；支持 16 位 PCM WAV / Ogg Opus，单次最长 120 秒、最大 8 MiB。";
             case 1:
-                return "OpenAI 兼容接口：multipart 发送 file，并附带 model、language、prompt、response_format 等字段。";
+                return "内置离线 TinyASR（JNI 直调）：运行在 ggboard 自身进程内，无需后台服务或联网，重启手机即用。支持中英混说、自动标点与热词偏置。";
             case 2:
+                return "OpenAI 兼容接口：multipart 发送 file，并附带 model、language、prompt、response_format 等字段。";
+            case 3:
                 return "原始 WAV POST：请求体直接发送 audio/wav 字节，响应可为纯文本或含 text/transcript/result 的 JSON。";
             default:
                 return "JSON Base64 POST：请求体为 {\"audio_base64\":\"...\",\"format\":\"wav\",\"model\":\"...\"}，适合自建网关。";
         }
     }
 
+    private static String urlHint(String protocol) {
+        String p = AsrConfig.normalizeProtocol(protocol);
+        if (AsrConfig.PROTO_DEEPSEEK.equals(p)) return "https://api.deepseek.com/v1/tools/asr";
+        if (AsrConfig.PROTO_OPENAI.equals(p)) return "http://127.0.0.1:8787/v1/audio/transcriptions";
+        return "http://127.0.0.1:8787/asr";
+    }
+
+    private static String urlHelper(String protocol) {
+        String p = AsrConfig.normalizeProtocol(protocol);
+        if (AsrConfig.PROTO_DEEPSEEK.equals(p)) {
+            return "可填服务根地址、.../v1 或完整地址，自动补全 DeepSeek ASR 路径";
+        }
+        if (AsrConfig.PROTO_OPENAI.equals(p)) {
+            return "可填根地址、.../v1 或完整路径，自动补全 /audio/transcriptions";
+        }
+        if (AsrConfig.PROTO_RAW.equals(p)) {
+            return "填写接收原始 audio/wav POST 的完整地址";
+        }
+        return "填写接收 JSON Base64 POST 的完整地址";
+    }
+
+    private static String keyLabel(String protocol) {
+        return AsrConfig.PROTO_DEEPSEEK.equals(AsrConfig.normalizeProtocol(protocol))
+                ? "DeepSeek API Key" : "API Key（可选）";
+    }
+
+    private void applyProtocolUi(String protocol) {
+        String p = AsrConfig.normalizeProtocol(protocol);
+        int pos = protocolIndex(p);
+        boolean isDeepSeek = AsrConfig.PROTO_DEEPSEEK.equals(p);
+        boolean isTinyAsr = AsrConfig.PROTO_TINYASR.equals(p);
+        protocolHintView.setText(protocolHint(pos));
+        compatFields.setVisibility(isDeepSeek ? View.GONE : View.VISIBLE);
+        if (modelGroup != null) modelGroup.setVisibility(isTinyAsr ? View.GONE : View.VISIBLE);
+        if (keyGroup != null) keyGroup.setVisibility(isTinyAsr ? View.GONE : View.VISIBLE);
+        if (headersGroup != null) headersGroup.setVisibility(isTinyAsr ? View.GONE : View.VISIBLE);
+        if (urlLabelView != null) {
+            urlLabelView.setText(isTinyAsr ? "模型目录（留空使用默认）" : "服务地址");
+        }
+        if (urlView != null) {
+            urlView.setHint(isTinyAsr ? TinyAsrNative.defaultModelsDirPath(this) : urlHint(p));
+        }
+        if (urlHelperView != null) {
+            if (isTinyAsr) {
+                urlHelperView.setText("默认目录：" + TinyAsrNative.defaultModelsDirPath(this)
+                        + "（需含 zh.tzf、silero_vad.onnx；可选 en-ru-uk.tzf、tinylid.bin）");
+            } else {
+                urlHelperView.setText(urlHelper(p));
+            }
+        }
+        if (keyLabelView != null) keyLabelView.setText(keyLabel(p));
+    }
+
+    private AsrConfig.ServiceProfile readProfileFromForm() {
+        AsrConfig.ServiceProfile sp = new AsrConfig.ServiceProfile();
+        sp.url = urlView.getText().toString().trim();
+        sp.apiKey = keyView.getText().toString().trim();
+        sp.model = modelView.getText().toString().trim();
+        sp.language = languageView.getText().toString().trim();
+        sp.prompt = promptView.getText().toString();
+        sp.extraHeaders = headersView.getText().toString();
+        sp.sanitize();
+        return sp;
+    }
+
+    private void applyProfileToForm(AsrConfig.ServiceProfile profile) {
+        AsrConfig.ServiceProfile sp = profile == null
+                ? AsrConfig.ServiceProfile.defaultFor(currentProtocol) : profile;
+        updatingUi = true;
+        try {
+            urlView.setText(sp.url);
+            keyView.setText(sp.apiKey);
+            modelView.setText(sp.model);
+            languageView.setText(sp.language);
+            promptView.setText(sp.prompt);
+            headersView.setText(sp.extraHeaders);
+        } finally {
+            updatingUi = false;
+        }
+    }
+
     private void fillFields(AsrConfig c) {
         c.sanitize();
-        urlView.setText(c.url);
-        keyView.setText(c.apiKey);
-        modelView.setText(c.model);
-        languageView.setText(c.language);
-        promptView.setText(c.prompt);
-        headersView.setText(c.extraHeaders);
-        protocolView.setSelection(protocolIndex(c.protocol));
-        timeoutView.setText(String.valueOf(c.timeoutSec));
-        maxRecordView.setText(String.valueOf(c.maxRecordSec));
-        silenceView.setText(String.valueOf(c.silenceMs));
-        longPressView.setText(String.valueOf(c.longPressMs));
-        vadRmsView.setText(String.valueOf(c.vadRms));
-        appendSpaceView.setChecked(c.appendSpace);
-        protocolHintView.setText(protocolHint(protocolIndex(c.protocol)));
-        compatFields.setVisibility(protocolIndex(c.protocol) == 0 ? View.GONE : View.VISIBLE);
+        updatingUi = true;
+        try {
+            currentProtocol = c.protocol;
+            profiles.put(c.protocol, c.toProfile());
+            protocolView.setSelection(protocolIndex(c.protocol));
+            urlView.setText(c.url);
+            keyView.setText(c.apiKey);
+            modelView.setText(c.model);
+            languageView.setText(c.language);
+            promptView.setText(c.prompt);
+            headersView.setText(c.extraHeaders);
+            timeoutView.setText(String.valueOf(c.timeoutSec));
+            maxRecordView.setText(String.valueOf(c.maxRecordSec));
+            silenceView.setText(String.valueOf(c.silenceMs));
+            longPressView.setText(String.valueOf(c.longPressMs));
+            vadRmsView.setText(String.valueOf(c.vadRms));
+            appendSpaceView.setChecked(c.appendSpace);
+            applyProtocolUi(c.protocol);
+        } finally {
+            updatingUi = false;
+        }
     }
 
     private static int parseInt(EditText e, int fallback) {
@@ -565,14 +706,11 @@ public final class AsrSettingsActivity extends Activity {
 
     private boolean saveFields(boolean notify) {
         AsrConfig old = AsrConfig.load(this);
+        AsrConfig.ServiceProfile currentProfile = readProfileFromForm();
+        profiles.put(currentProtocol, currentProfile);
         AsrConfig c = new AsrConfig();
-        c.url = urlView.getText().toString().trim();
-        c.apiKey = keyView.getText().toString().trim();
-        c.model = modelView.getText().toString().trim();
-        c.language = languageView.getText().toString().trim();
-        c.prompt = promptView.getText().toString();
-        c.extraHeaders = headersView.getText().toString();
-        c.protocol = protocolValue(protocolView.getSelectedItemPosition());
+        c.protocol = currentProtocol;
+        c.applyProfile(currentProfile);
         c.timeoutSec = parseInt(timeoutView, old.timeoutSec);
         c.maxRecordSec = parseInt(maxRecordView, old.maxRecordSec);
         c.silenceMs = parseInt(silenceView, old.silenceMs);
@@ -580,15 +718,20 @@ public final class AsrSettingsActivity extends Activity {
         c.vadRms = parseInt(vadRmsView, old.vadRms);
         c.appendSpace = appendSpaceView.isChecked();
         c.sanitize();
-        if (c.url.isEmpty()) {
-            if (notify) setStatus("请填写服务地址。DeepSeek 官方地址是 https://api.deepseek.com/v1/tools/asr", ERROR);
-            return false;
+        if (AsrConfig.PROTO_TINYASR.equals(c.protocol)) {
+            // 留空表示使用默认应用目录；自定义路径不要求 http:// 前缀。
+        } else {
+            if (c.url.isEmpty()) {
+                if (notify) setStatus("请填写服务地址。默认参考：" + urlHint(c.protocol), ERROR);
+                return false;
+            }
+            if (!(c.url.startsWith("http://") || c.url.startsWith("https://"))) {
+                if (notify) setStatus("服务地址需以 http:// 或 https:// 开头。", ERROR);
+                return false;
+            }
+            TinyAsrNative.release();
         }
-        if (!(c.url.startsWith("http://") || c.url.startsWith("https://"))) {
-            if (notify) setStatus("服务地址需以 http:// 或 https:// 开头。", ERROR);
-            return false;
-        }
-        c.save(this);
+        c.saveWithProfiles(this, profiles);
         fillFields(c);
         return true;
     }
@@ -630,14 +773,32 @@ public final class AsrSettingsActivity extends Activity {
         testButton.setEnabled(false);
         testButton.setText("测试中…");
         testButton.setAlpha(0.55f);
-        setStatus("正在发送 0.5 秒静音 WAV 到 " + (AsrConfig.PROTO_DEEPSEEK.equals(c.protocol) ? "DeepSeek ASR" : "配置的服务") + "…", ON_SURFACE_VARIANT);
+        final boolean isTinyAsr = AsrConfig.PROTO_TINYASR.equals(c.protocol);
+        setStatus(isTinyAsr
+                ? "正在加载内置 TinyASR 模型并执行静音自检…"
+                : "正在发送 0.5 秒静音 WAV 到 " + AsrConfig.displayName(c.protocol) + "…",
+                ON_SURFACE_VARIANT);
         scrollToStatus();
-        Toast.makeText(this, "正在测试服务连接…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, isTinyAsr ? "正在检测本地 TinyASR…" : "正在测试服务连接…", Toast.LENGTH_SHORT).show();
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    byte[] wav = AsrHttp.buildWav(new byte[16000], 16000);
                     long begin = System.currentTimeMillis();
+                    if (isTinyAsr) {
+                        final String info = TinyAsrNative.testAndInfo(AsrSettingsActivity.this, c);
+                        final long cost = System.currentTimeMillis() - begin;
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                resetTestButton();
+                                String shown = info.isEmpty() ? "模型就绪" : info;
+                                setStatus("✓ 本地 TinyASR 就绪（" + cost + " ms）：" + shown, SUCCESS);
+                                scrollToStatus();
+                                Toast.makeText(AsrSettingsActivity.this, "本地 TinyASR 就绪（" + cost + " ms）", Toast.LENGTH_LONG).show();
+                            }
+                        });
+                        return;
+                    }
+                    byte[] wav = AsrHttp.buildWav(new byte[16000], 16000);
                     final String text = AsrHttp.transcribe(c, wav);
                     final long cost = System.currentTimeMillis() - begin;
                     runOnUiThread(new Runnable() {

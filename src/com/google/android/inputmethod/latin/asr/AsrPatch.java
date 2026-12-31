@@ -143,6 +143,7 @@ public final class AsrPatch {
         sAppContext = context.getApplicationContext();
         if (context instanceof InputMethodService) sService = (InputMethodService) context;
         handler();
+        ClipboardEnhancer.attach(sAppContext);
         Log.i(TAG, "attached to " + context.getClass().getName());
         dbg("attach ctx=" + System.identityHashCode(context) + " service=" + System.identityHashCode(sService));
     }
@@ -163,13 +164,20 @@ public final class AsrPatch {
         sSpacePointerId = MotionEvent.INVALID_POINTER_ID;
         sIgnoreUntilFinalUp = false;
         cancelRecording();
+        ClipboardEnhancer.detach();
         sService = null;
         Log.i(TAG, "detached");
+    }
+
+    /** Called when the IME window is shown. */
+    public static void onWindowShown() {
+        ClipboardEnhancer.onWindowShown();
     }
 
     /** Called when the IME window is hidden. */
     public static void onWindowHidden() {
         dbg("windowHidden recording=" + sRecording + " processing=" + sProcessing + " triggered=" + sLongPressTriggered + " armed=" + sLongPressArmed);
+        ClipboardEnhancer.onWindowHidden();
         sStartToken++;
         sStarting = false;
         sProcessing = false;
@@ -845,17 +853,27 @@ public final class AsrPatch {
         }
         sSwipeFocus = VoiceOverlayView.ACTION_SEND;
         final AsrConfig cfg = AsrConfig.load(ctx);
-        if (cfg.url.trim().isEmpty()) {
-            dbg("startRecording empty url");
-            toast("请先在 ggboard 设置中填写服务地址");
-            openSettings(ctx);
-            return false;
-        }
-        if (AsrConfig.PROTO_DEEPSEEK.equals(cfg.protocol) && cfg.apiKey.trim().isEmpty()) {
-            dbg("startRecording empty key");
-            toast("请先在 ggboard 设置中填写 DeepSeek API Key");
-            openSettings(ctx);
-            return false;
+        if (AsrConfig.PROTO_TINYASR.equals(cfg.protocol)) {
+            if (!TinyAsrNative.hasRequiredModels(ctx, cfg)) {
+                File dir = TinyAsrNative.resolveModelsDir(ctx, cfg.url);
+                dbg("startRecording tinyasr models missing dir=" + dir.getAbsolutePath());
+                toast("缺少 TinyASR 模型文件（zh.tzf / silero_vad.onnx）：" + dir.getAbsolutePath());
+                openSettings(ctx);
+                return false;
+            }
+        } else {
+            if (cfg.url.trim().isEmpty()) {
+                dbg("startRecording empty url");
+                toast("请先在 ggboard 设置中填写服务地址");
+                openSettings(ctx);
+                return false;
+            }
+            if (AsrConfig.PROTO_DEEPSEEK.equals(cfg.protocol) && cfg.apiKey.trim().isEmpty()) {
+                dbg("startRecording empty key");
+                toast("请先在 ggboard 设置中填写 DeepSeek API Key");
+                openSettings(ctx);
+                return false;
+            }
         }
         if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             dbg("startRecording no permission");
@@ -1468,9 +1486,15 @@ public final class AsrPatch {
                         finishError("录音太短", token);
                         return;
                     }
-                    byte[] wav = AsrHttp.buildWav(raw, SAMPLE_RATE);
-                    dbg("ASR request start bytes=" + wav.length + " proto=" + cfg.protocol + " host=" + hostOf(cfg.url));
-                    String text = AsrHttp.transcribe(cfg, wav);
+                    String text;
+                    if (AsrConfig.PROTO_TINYASR.equals(cfg.protocol)) {
+                        dbg("TinyASR native transcribe start pcmBytes=" + raw.length);
+                        text = TinyAsrNative.transcribePcm16(ctx, cfg, raw);
+                    } else {
+                        byte[] wav = AsrHttp.buildWav(raw, SAMPLE_RATE);
+                        dbg("ASR request start bytes=" + wav.length + " proto=" + cfg.protocol + " host=" + hostOf(cfg.url));
+                        text = AsrHttp.transcribe(cfg, wav);
+                    }
                     dbg("ASR request done chars=" + (text == null ? 0 : text.length()));
                     text = text == null ? "" : text.trim();
                     if (text.isEmpty()) {

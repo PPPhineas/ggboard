@@ -151,8 +151,20 @@ public final class AsrSettingsInjector {
                     break;
                 }
             }
-            if (find.invoke(root, KEY) != null) {
-                // 已注入过：每次观察都顺手删除 Gboard 原生“语音输入”入口。
+            Object existing = find.invoke(root, KEY);
+            if (existing != null) {
+                // 已注入过：刷新当前服务摘要，并顺手删除 Gboard 原生“语音输入”入口。
+                try {
+                    Context ctx = (Context) getField(existing, "j");
+                    if (ctx == null) {
+                        Method getContext = fragment.getClass().getMethod("getContext");
+                        ctx = (Context) getContext.invoke(fragment);
+                    }
+                    if (ctx != null) {
+                        Method setSummary = prefClass.getMethod("n", CharSequence.class);
+                        setSummary.invoke(existing, buildSummary(ctx));
+                    }
+                } catch (Throwable ignored) {}
                 if (voice != null) removeVoicePreference(voice, groupClass, prefClass);
                 return true;
             }
@@ -187,7 +199,7 @@ public final class AsrSettingsInjector {
             setField(pref, "q", "ASR 语音识别");
             setField(pref, "r", KEY);
             Method setSummary = prefClass.getMethod("n", CharSequence.class);
-            setSummary.invoke(pref, "DeepSeek · 长按空格说话");
+            setSummary.invoke(pref, buildSummary(context));
 
             Intent intent = new Intent();
             intent.setClassName(context.getPackageName(),
@@ -281,6 +293,15 @@ public final class AsrSettingsInjector {
             Log.e(TAG, "remove stock voice input preference failed", t);
         }
         return false;
+    }
+
+    private static String buildSummary(Context context) {
+        try {
+            AsrConfig cfg = AsrConfig.load(context);
+            return AsrConfig.displayName(cfg.protocol) + " · 长按空格说话";
+        } catch (Throwable ignored) {
+            return "ASR · 长按空格说话";
+        }
     }
 
     private static Object getField(Object o, String name) throws Exception {
